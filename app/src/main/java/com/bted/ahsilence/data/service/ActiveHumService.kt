@@ -10,6 +10,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.bted.ahsilence.core.constants.AudioConstants
 import com.bted.ahsilence.core.di.AudioEngineLocator
+import com.bted.ahsilence.core.logging.AppLogger
 import com.bted.ahsilence.domain.port.AudioEngine
 
 class ActiveHumService : Service() {
@@ -24,14 +25,29 @@ class ActiveHumService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             AudioConstants.ACTION_START -> {
-                startForegroundSafely()
-                engine.startAntiNoiseEmission()
+                try {
+                    startForegroundSafely()
+                    engine.startAntiNoiseEmission()
+                } catch (exception: Exception) {
+                    AppLogger.e("Unable to start ANC engine: ${exception.message}")
+                    engine.stop()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
             }
+
             AudioConstants.ACTION_UPDATE_PARAMS -> {
-                val amplitude = intent.getFloatExtra(AudioConstants.EXTRA_AMPLITUDE, AudioConstants.DEFAULT_AMPLITUDE_PERCENT)
-                val phase = intent.getFloatExtra(AudioConstants.EXTRA_PHASE, AudioConstants.DEFAULT_PHASE_DEGREES)
+                val amplitude = intent.getFloatExtra(
+                    AudioConstants.EXTRA_AMPLITUDE,
+                    AudioConstants.DEFAULT_AMPLITUDE_PERCENT
+                )
+                val phase = intent.getFloatExtra(
+                    AudioConstants.EXTRA_PHASE,
+                    AudioConstants.DEFAULT_PHASE_DEGREES
+                )
                 engine.updateParameters(amplitude, phase)
             }
+
             AudioConstants.ACTION_STOP -> {
                 engine.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -45,6 +61,7 @@ class ActiveHumService : Service() {
 
     override fun onDestroy() {
         engine.stop()
+        engine.release()
         super.onDestroy()
     }
 
@@ -57,8 +74,17 @@ class ActiveHumService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(AudioConstants.NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val serviceTypes =
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            startForeground(AudioConstants.NOTIFICATION_ID, notification, serviceTypes)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                AudioConstants.NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
         } else {
             startForeground(AudioConstants.NOTIFICATION_ID, notification)
         }

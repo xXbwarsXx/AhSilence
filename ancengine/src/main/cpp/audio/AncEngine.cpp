@@ -21,11 +21,13 @@ AncEngine::~AncEngine() {
 }
 
 oboe::Result AncEngine::start() {
-    // Per Oboe's FullDuplexStream guidance: open the OUTPUT stream first.
+    // Shared mode is more widely supported across Android devices and USB-C
+    // audio adapters than Exclusive/MMAP mode. Keep LowLatency as a request,
+    // but do not require exclusive hardware access.
     oboe::AudioStreamBuilder outBuilder;
     outBuilder.setDirection(oboe::Direction::Output)
             ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setSharingMode(oboe::SharingMode::Exclusive)
+            ->setSharingMode(oboe::SharingMode::Shared)
             ->setFormat(oboe::AudioFormat::Float)
             ->setChannelCount(oboe::ChannelCount::Mono)
             ->setSampleRate(mPreferredSampleRate)
@@ -40,13 +42,10 @@ oboe::Result AncEngine::start() {
     setOutputStream(mOutputStream.get());
     mActualSampleRate = mOutputStream->getSampleRate();
 
-    // Input stream: match the output's *actual* negotiated sample rate, and
-    // give it extra buffer headroom per the FullDuplexStream wiki guidance
-    // so the read cursor never collides with the write cursor.
     oboe::AudioStreamBuilder inBuilder;
     inBuilder.setDirection(oboe::Direction::Input)
             ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setSharingMode(oboe::SharingMode::Exclusive)
+            ->setSharingMode(oboe::SharingMode::Shared)
             ->setFormat(oboe::AudioFormat::Float)
             ->setChannelCount(oboe::ChannelCount::Mono)
             ->setSampleRate(mActualSampleRate)
@@ -57,6 +56,7 @@ oboe::Result AncEngine::start() {
         LOGE("Failed to open input stream: %s", oboe::convertToText(result));
         mOutputStream->close();
         mOutputStream.reset();
+        setOutputStream(nullptr);
         return result;
     }
     setInputStream(mInputStream.get());
@@ -110,9 +110,15 @@ oboe::DataCallbackResult AncEngine::onBothStreamsReady(
     const auto *in = static_cast<const float *>(inputData);
     auto *out = static_cast<float *>(outputData);
 
-    // Snapshot the atomics ONCE per callback -- not once per sample -- so the
-    // whole buffer is processed against one consistent parameter set and the
-    // per-sample loop below never touches std::atomic.
+    if (in == nullptr || out == nullptr) {
+        if (out != nullptr) {
+            std::fill(out, out + numOutputFrames, 0.0f);
+        }
+        return mIsRunning.load(std::memory_order_relaxed)
+                       ? oboe::DataCallbackResult::Continue
+                       : oboe::DataCallbackResult::Stop;
+    }
+
     const float gain = mGainCoefficient.load(std::memory_order_relaxed);
     const float phaseOffset = mPhaseOffsetRad.load(std::memory_order_relaxed);
     const float freqHz = mTargetFrequencyHz.load(std::memory_order_relaxed);
@@ -121,38 +127,25 @@ oboe::DataCallbackResult AncEngine::onBothStreamsReady(
     const int numFrames = std::min(numInputFrames, numOutputFrames);
 
     for (int i = 0; i < numFrames; ++i) {
-        // (1) The error mic hears both the residual ambient hum AND whatever
-        // we just emitted -- on a single device, that acoustic coupling is
-        // exactly the error signal FxLMS needs, not a bug to work around.
         const float error = in[i];
 
-        // (2) Locally-synthesized reference: zero capture latency by
-        // construction. phaseOffset lets the UI trim sit on top of whatever
-        // the adaptive weights are already converging toward.
         float cosRef, sinRef;
         mReferenceOscillator.nextSample(cosRef, sinRef, phaseOffset);
         cosRef *= gain;
         sinRef *= gain;
         const std::array<float, kReferenceTaps> referenceVector{cosRef, sinRef};
 
-        // (3) Controller output -> anti-noise sample. Clamped as a safety
-        // ceiling against transient divergence while (re)converging.
         float y = mAdaptiveFilter.computeOutput(referenceVector);
         y = std::clamp(y, -1.0f, 1.0f);
         out[i] = y;
 
-        // (4) Filtered-X: push the REFERENCE (not y) through the secondary
-        // path estimate -- the mechanism that keeps LMS stable in the
-        // presence of output/acoustic delay. See FxLmsFilter.h.
         const std::array<float, kReferenceTaps> filteredReferenceVector{
                 mSecondaryPathCos.process(cosRef),
                 mSecondaryPathSin.process(sinRef)};
 
-        // (5) Adapt weights from the true acoustic error.
         mAdaptiveFilter.adapt(filteredReferenceVector, error);
     }
 
-    // Rare edge case (input/output burst sizes differ this callback): pad silence.
     for (int i = numFrames; i < numOutputFrames; ++i) {
         out[i] = 0.0f;
     }
@@ -163,9 +156,6 @@ oboe::DataCallbackResult AncEngine::onBothStreamsReady(
 }
 
 void AncEngine::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error) {
-    // Runs on a dedicated Oboe-owned thread, never the audio callback thread,
-    // so logging here is safe. Typical cause: a route change (headphone
-    // plug/unplug, Bluetooth connect) forcing a stream teardown.
     if (stream) {
         LOGE("Stream closed after error: %s. direction=%d",
              oboe::convertToText(error), static_cast<int>(stream->getDirection()));

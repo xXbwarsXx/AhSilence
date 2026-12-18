@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,51 +21,51 @@ import com.bted.ahsilence.ui.theme.AhSilenceTheme
 
 class MainActivity : ComponentActivity() {
 
-    // Inject the ViewModel natively. No heavy third-party DI frameworks required.
     private val viewModel: ControlViewModel by viewModels()
 
-    // ==========================================
-    // 1. OS PERMISSION HANDLING
-    // ==========================================
-
-    // Asks the user for microphone and background notification access on first launch
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val audioGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: false
-        if (!audioGranted) {
-            // In a production app, you would show a clean UI error state here
-            // explaining that the app physically cannot cancel noise without the mic.
+    ) {
+        if (hasMicrophonePermission()) {
+            // Do not open AudioRecord until Android has actually granted permission.
+            viewModel.analyzeEnvironment()
+        } else {
+            Toast.makeText(
+                this,
+                "Microphone permission is required for acoustic analysis.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
-    // ==========================================
-    // 2. LIFECYCLE ENTRY POINT
-    // ==========================================
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         requestRequiredPermissions()
 
         setContent {
-            // Wraps the app in your strict OLED-Black / Neon Amber aesthetic
             AhSilenceTheme {
-
-                // Observe the pure Kotlin StateFlow at 120fps
                 val uiState by viewModel.state.collectAsState()
 
-                // Render the "Dumb" UI
                 DashboardScreen(
                     state = uiState,
                     onPhaseChanged = { newPhase -> viewModel.updatePhase(newPhase) },
                     onAmplitudeChanged = { newAmp -> viewModel.updateAmplitude(newAmp) },
                     onTogglePower = {
-                        val isNowEmitting = viewModel.togglePowerStatus()
-                        if (isNowEmitting) {
-                            startAcousticService()
-                        } else {
+                        if (uiState.isEmitting) {
+                            viewModel.togglePowerStatus()
                             stopAcousticService()
+                        } else if (!hasMicrophonePermission()) {
+                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                        } else if (uiState.detectedFrequencyHz <= 0f) {
+                            Toast.makeText(
+                                this,
+                                "No stable low-frequency tone was detected. Scanning again…",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            viewModel.analyzeEnvironment()
+                        } else {
+                            viewModel.togglePowerStatus()
+                            startAcousticService()
                         }
                     }
                 )
@@ -72,20 +73,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // ==========================================
-    // 3. OS SERVICE BRIDGING
-    // ==========================================
+    private fun hasMicrophonePermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
 
-    /**
-     * Fires the intent to ignite the Foreground Service, putting the OS shield up
-     * so Android doesn't kill your DSP loop.
-     */
+    private fun requestRequiredPermissions() {
+        val missing = mutableListOf<String>()
+
+        if (!hasMicrophonePermission()) {
+            missing += Manifest.permission.RECORD_AUDIO
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.POST_NOTIFICATIONS
+        }
+
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
+        } else {
+            viewModel.analyzeEnvironment()
+        }
+    }
+
     private fun startAcousticService() {
         val intent = Intent(this, ActiveHumService::class.java).apply {
             action = AudioConstants.ACTION_START
         }
 
-        // Android O+ requires startForegroundService to guarantee the notification displays
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
@@ -93,30 +114,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Safely tears down the OS shield and destroys the service.
-     */
     private fun stopAcousticService() {
         val intent = Intent(this, ActiveHumService::class.java).apply {
             action = AudioConstants.ACTION_STOP
         }
         startService(intent)
-    }
-
-    private fun requestRequiredPermissions() {
-        val permissionsToRequest = mutableListOf(Manifest.permission.RECORD_AUDIO)
-
-        // API 33+ strictly requires explicit permission to post the Foreground Service notification
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-
-        val missingPermissions = permissionsToRequest.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-
-        if (missingPermissions.isNotEmpty()) {
-            permissionLauncher.launch(missingPermissions.toTypedArray())
-        }
     }
 }
