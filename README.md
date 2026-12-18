@@ -15,7 +15,7 @@ No custom circuit or Raspberry Pi build is needed for the Android app.
 
 ## Download an APK (no Android Studio required)
 
-Every push to master or main, and every manual workflow run, builds an installable debug APK with GitHub Actions.
+Every push to master or main, and every manual workflow run, builds an installable debug APK with GitHub Actions. The default branch in this fork is master, and it is included in the CI triggers.
 
 1. Open the repository's Actions tab.
 2. Select Android CI and open the latest successful run.
