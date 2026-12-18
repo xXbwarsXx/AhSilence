@@ -1,6 +1,6 @@
 [versions]
 agp = "8.9.2"
-kotlin = "2.0.21"
+kotlin = "2.2.20"
 compileSdk = "36"
 minSdk = "26"
 targetSdk = "35"
